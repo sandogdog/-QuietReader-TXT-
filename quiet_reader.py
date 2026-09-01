@@ -3,17 +3,22 @@ from __future__ import annotations
 import bisect
 import ctypes
 from ctypes import wintypes
+import faulthandler
 import json
 import os
+import queue
 import re
 import sys
+import threading
 import tkinter as tk
+import time
+import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
 
 
-APP_NAME = "智能文档助手"
+APP_NAME = "DeepSeek"
 VK_F = 0x46
 VK_A = 0x41
 VK_C = 0x43
@@ -29,16 +34,227 @@ VK_ADD = 0x6B
 VK_SUBTRACT = 0x6D
 VK_OEM_PLUS = 0xBB
 VK_OEM_MINUS = 0xBD
+VK_OEM_3 = 0xC0
 VK_OEM_5 = 0xDC
 VK_CONTROL = 0x11
 VK_SHIFT = 0x10
 VK_MENU = 0x12
+HOTKEY_SCAN_MS = 5
+HOTKEY_DISPATCH_MS = 5
 
 PAPER = "#ffffff"
 INK = "#3e4248"
 MUTED = "#9299a0"
 ACCENT = "#8fa39a"
 PANEL = "#ffffff"
+
+WM_TRAYICON = 0x8001
+WM_COMMAND = 0x0111
+WM_CLOSE = 0x0010
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
+NIM_DELETE = 0x00000002
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+TRAY_ICON_ID = 1
+TRAY_SHOW_HIDE = 1001
+TRAY_EXIT = 1002
+LRESULT = ctypes.c_ssize_t
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uTimeoutOrVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_byte * 16),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+def configure_win32_api() -> None:
+    """Declare pointer-sized Win32 signatures used by the tray integration."""
+    if sys.platform != "win32":
+        return
+
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.CreateIcon.argtypes = [
+        wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int,
+        wintypes.BYTE, wintypes.BYTE, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    user32.CreateIcon.restype = wintypes.HICON
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR
+    ]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, wintypes.HWND, ctypes.POINTER(wintypes.RECT),
+    ]
+    user32.TrackPopupMenu.restype = wintypes.UINT
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.IsChild.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.SendMessageW.restype = LRESULT
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    user32.SetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    user32.SetWindowTextW.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = wintypes.SHORT
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    shell32.Shell_NotifyIconW.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)
+    ]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+
+def runtime_log_path() -> Path:
+    return user_data_path().with_name("crash.log")
+
+
+def log_exception(context: str, exception: BaseException | None = None) -> None:
+    """Best-effort logging for windowed mode, where stderr is unavailable."""
+    try:
+        path = runtime_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as log:
+            log.write(f"\n[{context}]\n")
+            if exception is None:
+                traceback.print_exc(file=log)
+            else:
+                traceback.print_exception(type(exception), exception, exception.__traceback__, file=log)
+    except BaseException:
+        pass
+
+
+def create_locked_tray_icon() -> int:
+    """Create a clearly different 16 px gray padlock icon with per-pixel alpha."""
+    width = height = 16
+    pixels = bytearray(width * height * 4)
+
+    def put_pixel(x: int, y: int, color: tuple[int, int, int, int]) -> None:
+        # CreateIcon expects the color bitmap from bottom to top in BGRA order.
+        red, green, blue, alpha = color
+        offset = ((height - 1 - y) * width + x) * 4
+        pixels[offset : offset + 4] = bytes((blue, green, red, alpha))
+
+    outline = (82, 87, 92, 255)
+    fill = (142, 147, 152, 255)
+    highlight = (190, 194, 198, 255)
+    transparent = (0, 0, 0, 0)
+    for y in range(height):
+        for x in range(width):
+            put_pixel(x, y, transparent)
+
+    # Shackle.
+    for y in range(2, 8):
+        for x in range(4, 12):
+            on_ring = (
+                (y in (2, 3) and 6 <= x <= 9)
+                or (x in (4, 5, 10, 11) and 4 <= y <= 7)
+            )
+            if on_ring:
+                put_pixel(x, y, highlight if x in (4, 6, 7) else outline)
+
+    # Lock body and keyhole.
+    for y in range(7, 15):
+        for x in range(2, 14):
+            edge = x in (2, 13) or y in (7, 14)
+            put_pixel(x, y, outline if edge else fill)
+    for x, y in ((7, 10), (8, 10), (7, 11), (8, 11), (7, 12), (8, 12)):
+        put_pixel(x, y, outline)
+
+    user32 = ctypes.windll.user32
+    and_mask = (ctypes.c_ubyte * (width * height // 8))()
+    xor_mask = (ctypes.c_ubyte * len(pixels)).from_buffer_copy(pixels)
+    return int(user32.CreateIcon(None, width, height, 1, 32, and_mask, xor_mask) or 0)
 
 
 def user_data_path() -> Path:
@@ -63,12 +279,24 @@ def read_txt(path: Path) -> str:
 class QuietReader:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        self.root.report_callback_exception = self.report_tk_exception
         self.root.title(APP_NAME)
         self.root.minsize(360, 260)
         self.root.configure(bg=PAPER)
         self.root.overrideredirect(True)
-        self.icon_path = Path(__file__).resolve().parent / "assets" / "document_ai.ico"
+        self.icon_path = Path(__file__).resolve().parent / "assets" / "deepseek.ico"
         self.icon_handles: list[int] = []
+        self.tray_icons: dict[str, int] = {}
+        self.tray_data: NOTIFYICONDATAW | None = None
+        self.tray_hwnd = 0
+        self.window_proc_callback = None
+        self.taskbar_created_message = 0
+        self.tray_window_class = f"DeepSeekTrayWindow_{os.getpid()}"
+        self.tray_callback_active = True
+        self.last_tray_left_click = 0.0
+        self.pending_tray_actions: list[str] = []
+        self.main_hwnd = 0
+        self.closing = False
         if sys.platform == "win32" and self.icon_path.is_file():
             try:
                 self.root.iconbitmap(str(self.icon_path))
@@ -94,6 +322,12 @@ class QuietReader:
         recent_files = self.settings.get("recent_files", [])
         self.recent_files: list[str] = recent_files if isinstance(recent_files, list) else []
         self.global_action_states: dict[str, bool] = {}
+        self.pending_hotkey_actions: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self.visibility_toggle_pending = False
+        self.visibility_toggle_lock = threading.Lock()
+        self.hotkey_stop_event = threading.Event()
+        self.hotkey_thread: threading.Thread | None = None
+        self.hotkeys_locked = False
         self.save_job: str | None = None
         self.resize_mode = ""
         self.pointer_start = (0, 0)
@@ -126,7 +360,8 @@ class QuietReader:
         self.apply_topmost()
         self.apply_opacity()
         self.root.after(50, self.configure_windows_window)
-        self.root.after(100, self.poll_hotkey)
+        self.start_hotkey_monitor()
+        self.root.after(HOTKEY_DISPATCH_MS, self.poll_hotkey)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(180, self.show_welcome)
         self.root.after(800, self.schedule_save)
@@ -297,6 +532,7 @@ class QuietReader:
 
     def bind_events(self) -> None:
         if sys.platform != "win32":
+            self.root.bind("<KeyPress-grave>", lambda _e: self.toggle_hotkey_lock())
             self.root.bind("<KeyPress-z>", lambda _e: self.previous_page())
             self.root.bind("<KeyPress-c>", lambda _e: self.next_page())
             self.root.bind("<bar>", lambda _e: self.close())
@@ -337,6 +573,7 @@ class QuietReader:
                 "D  隐藏 / 显示工具栏\n"
                 "Ctrl + / -  调整字号\n"
                 "F  最小化 / 恢复并选中窗口\n"
+                "`  锁定 / 恢复全部快捷键\n"
                 "|  保存进度并紧急关闭"
             )
         )
@@ -566,8 +803,8 @@ class QuietReader:
         if sys.platform == "win32":
             try:
                 ctypes.windll.user32.ShowWindow(
-                    wintypes.HWND(self.window_handle()), 6
-                )  # SW_MINIMIZE
+                    wintypes.HWND(self.window_handle()), 0
+                )  # SW_HIDE; the tray icon remains available
                 return
             except (AttributeError, OSError, tk.TclError):
                 pass
@@ -577,7 +814,23 @@ class QuietReader:
         if self.window_is_minimized():
             self.restore_window()
         else:
+            # Visibility is the source of truth. Foreground-window detection is
+            # timing-sensitive on Windows and made a captured F press look lost.
             self.panic_minimize()
+
+    def window_is_foreground(self) -> bool:
+        if sys.platform != "win32":
+            return bool(self.root.focus_displayof())
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = wintypes.HWND(self.window_handle())
+            foreground = user32.GetForegroundWindow()
+            return bool(
+                foreground
+                and (foreground == hwnd.value or user32.IsChild(hwnd, foreground))
+            )
+        except (AttributeError, OSError, tk.TclError):
+            return False
 
     def restore_window(self) -> None:
         if sys.platform == "win32":
@@ -601,29 +854,26 @@ class QuietReader:
         window_id = self.root.winfo_id()
         if sys.platform != "win32":
             return window_id
-        get_parent = ctypes.windll.user32.GetParent
-        get_parent.restype = wintypes.HWND
-        return int(get_parent(wintypes.HWND(window_id)) or window_id)
+        parent = ctypes.windll.user32.GetParent(wintypes.HWND(window_id))
+        return int(parent or window_id)
 
     def configure_windows_window(self) -> None:
-        """Keep the borderless window represented on the Windows taskbar."""
+        """Represent the borderless window in the notification area only."""
         if sys.platform != "win32":
             return
         try:
             desired_geometry = self.startup_geometry
             hwnd = self.window_handle()
+            self.main_hwnd = hwnd
             user32 = ctypes.windll.user32
             ex_style = user32.GetWindowLongW(wintypes.HWND(hwnd), -20)
-            ex_style = (ex_style | 0x00040000) & ~0x00000080  # APPWINDOW, not TOOLWINDOW
+            ex_style = (ex_style | 0x00000080) & ~0x00040000  # TOOLWINDOW, not APPWINDOW
             user32.SetWindowLongW(wintypes.HWND(hwnd), -20, ex_style)
             user32.SetWindowTextW(wintypes.HWND(hwnd), APP_NAME)
             self.apply_windows_icons(hwnd)
             refresh_flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
             user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, refresh_flags)
-            # A hide/show cycle makes Explorer create the taskbar button now,
-            # rather than waiting until the user first activates the window.
-            user32.ShowWindow(wintypes.HWND(hwnd), 0)  # SW_HIDE
-            user32.ShowWindow(wintypes.HWND(hwnd), 4)  # SW_SHOWNOACTIVATE
+            self.create_tray_icon(hwnd)
             self.apply_window_geometry(desired_geometry, hwnd)
             self.root.after(120, lambda: self.finish_startup_position(desired_geometry))
         except (AttributeError, OSError, tk.TclError):
@@ -663,11 +913,175 @@ class QuietReader:
         big_icon = load_image(None, str(self.icon_path), 1, 32, 32, flags)
         small_icon = load_image(None, str(self.icon_path), 1, 16, 16, flags)
         if big_icon:
-            user32.SendMessageW(wintypes.HWND(hwnd), 0x0080, 1, big_icon)
+            user32.SendMessageW(wintypes.HWND(hwnd), 0x0080, 1, int(big_icon))
             self.icon_handles.append(int(big_icon))
         if small_icon:
-            user32.SendMessageW(wintypes.HWND(hwnd), 0x0080, 0, small_icon)
+            user32.SendMessageW(wintypes.HWND(hwnd), 0x0080, 0, int(small_icon))
             self.icon_handles.append(int(small_icon))
+
+    def create_tray_icon(self, hwnd: int) -> None:
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        tray_icon = user32.LoadImageW(None, str(self.icon_path), 1, 16, 16, 0x0010)
+        if not tray_icon:
+            return
+        self.icon_handles.append(int(tray_icon))
+        self.tray_icons["normal"] = int(tray_icon)
+        # Use an explicit gray padlock; LR_MONOCHROME can leave ICOs unchanged.
+        locked_icon = create_locked_tray_icon()
+        if locked_icon:
+            self.icon_handles.append(locked_icon)
+            self.tray_icons["locked"] = locked_icon
+
+        callback_type = ctypes.WINFUNCTYPE(
+            LRESULT,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        )
+        self.window_proc_callback = callback_type(self.tray_window_proc)
+        instance = ctypes.windll.kernel32.GetModuleHandleW(None)
+        window_class = WNDCLASSW()
+        window_class.lpfnWndProc = ctypes.cast(
+            self.window_proc_callback, ctypes.c_void_p
+        )
+        window_class.hInstance = wintypes.HINSTANCE(instance)
+        window_class.lpszClassName = self.tray_window_class
+        user32.RegisterClassW(ctypes.byref(window_class))
+        self.tray_hwnd = int(
+            user32.CreateWindowExW(
+                0,
+                self.tray_window_class,
+                APP_NAME,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                wintypes.HINSTANCE(instance),
+                None,
+            )
+            or 0
+        )
+        if not self.tray_hwnd:
+            return
+        data = NOTIFYICONDATAW()
+        data.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        data.hWnd = wintypes.HWND(self.tray_hwnd)
+        data.uID = TRAY_ICON_ID
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        data.uCallbackMessage = WM_TRAYICON
+        data.hIcon = wintypes.HICON(tray_icon)
+        data.szTip = f"{APP_NAME}（快捷键可用，按 ` 锁定）"
+        self.tray_data = data
+
+        self.taskbar_created_message = user32.RegisterWindowMessageW("TaskbarCreated")
+        shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data))
+
+    def update_tray_lock_state(self) -> None:
+        if sys.platform != "win32" or self.tray_data is None:
+            return
+        icon_name = "locked" if self.hotkeys_locked else "normal"
+        icon_handle = self.tray_icons.get(icon_name) or self.tray_icons.get("normal")
+        if icon_handle:
+            self.tray_data.hIcon = wintypes.HICON(icon_handle)
+        self.tray_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        self.tray_data.szTip = (
+            f"{APP_NAME}（快捷键已锁定，按 ` 恢复）"
+            if self.hotkeys_locked
+            else f"{APP_NAME}（快捷键可用，按 ` 锁定）"
+        )
+        ctypes.windll.shell32.Shell_NotifyIconW(
+            NIM_MODIFY, ctypes.byref(self.tray_data)
+        )
+
+    def toggle_hotkey_lock(self) -> None:
+        self.hotkeys_locked = not self.hotkeys_locked
+        self.update_tray_lock_state()
+
+    def tray_window_proc(self, hwnd, message, wparam, lparam):
+        """Record native events only; calling Tk here can make Tcl abort on re-entry."""
+        try:
+            if not self.tray_callback_active:
+                return ctypes.windll.user32.DefWindowProcW(hwnd, message, wparam, lparam)
+            if message == WM_CLOSE:
+                self.pending_tray_actions.append("close")
+                return 0
+            if message == WM_TRAYICON and int(wparam) == TRAY_ICON_ID:
+                mouse_message = int(lparam) & 0xFFFF
+                if mouse_message == WM_LBUTTONUP:
+                    now = time.monotonic()
+                    if now - self.last_tray_left_click < 0.35:
+                        return 0
+                    self.last_tray_left_click = now
+                    self.pending_tray_actions.append("toggle")
+                    return 0
+                if mouse_message == WM_LBUTTONDBLCLK:
+                    return 0
+                if mouse_message == WM_RBUTTONUP:
+                    self.show_tray_menu(hwnd)
+                    return 0
+            if message == self.taskbar_created_message and self.tray_data is not None:
+                ctypes.windll.shell32.Shell_NotifyIconW(
+                    NIM_ADD, ctypes.byref(self.tray_data)
+                )
+                return 0
+            return ctypes.windll.user32.DefWindowProcW(hwnd, message, wparam, lparam)
+        except BaseException as exception:
+            log_exception("tray_window_proc", exception)
+            try:
+                return ctypes.windll.user32.DefWindowProcW(hwnd, message, wparam, lparam)
+            except BaseException:
+                return 0
+
+    def report_tk_exception(self, exception_type, exception, traceback_object) -> None:
+        try:
+            exception.__traceback__ = traceback_object
+        except (AttributeError, TypeError):
+            pass
+        log_exception("tk_callback", exception)
+
+    def show_tray_menu(self, hwnd: int) -> None:
+        user32 = ctypes.windll.user32
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        main_hwnd = wintypes.HWND(self.main_hwnd) if self.main_hwnd else None
+        hidden = bool(
+            not main_hwnd
+            or user32.IsIconic(main_hwnd)
+            or not user32.IsWindowVisible(main_hwnd)
+        )
+        label = "显示窗口" if hidden else "隐藏窗口"
+        user32.AppendMenuW(menu, 0, TRAY_SHOW_HIDE, label)
+        user32.AppendMenuW(menu, 0x00000800, 0, None)  # MF_SEPARATOR
+        user32.AppendMenuW(menu, 0, TRAY_EXIT, "退出")
+        point = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(point))
+        user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        command = user32.TrackPopupMenu(
+            menu, 0x0100 | 0x0002, point.x, point.y, 0, wintypes.HWND(hwnd), None
+        )
+        user32.DestroyMenu(menu)
+        if command == TRAY_SHOW_HIDE:
+            self.pending_tray_actions.append("toggle")
+        elif command == TRAY_EXIT:
+            self.pending_tray_actions.append("close")
+
+    def consume_tray_actions(self) -> bool:
+        """Run queued tray work from a normal Tk timer callback, never WNDPROC."""
+        actions = self.pending_tray_actions[:]
+        self.pending_tray_actions.clear()
+        for action in actions:
+            if action == "close":
+                self.close()
+                return False
+            if action == "toggle":
+                self.toggle_window_visibility()
+        return True
 
     def start_window_drag(self, event: tk.Event) -> None:
         self.drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
@@ -753,24 +1167,89 @@ class QuietReader:
         self.schedule_save()
 
     def poll_hotkey(self) -> None:
-        if sys.platform == "win32":
-            current_states = self.read_global_actions()
-            for action, is_pressed in current_states.items():
-                was_pressed = self.global_action_states.get(action, False)
-                if is_pressed and not was_pressed:
-                    if action == "close":
-                        self.close()
-                        return
-                    self.perform_global_action(action)
-            self.global_action_states = current_states
-        self.root.after(80, self.poll_hotkey)
+        if not self.consume_tray_actions():
+            return
+        actions: list[str] = []
+        while True:
+            try:
+                actions.append(self.pending_hotkey_actions.get_nowait())
+            except queue.Empty:
+                break
+
+        # Lock changes always win over every shortcut captured in the same UI
+        # batch. This also prevents a pending F from firing during unlock.
+        lock_toggled = False
+        for action in actions:
+            if action == "lock":
+                self.toggle_hotkey_lock()
+                lock_toggled = True
+
+        # F is a state toggle, so repeated presses while Tk is busy must collapse
+        # into one request instead of later hiding/restoring each other.
+        with self.visibility_toggle_lock:
+            toggle_visibility = self.visibility_toggle_pending
+            self.visibility_toggle_pending = False
+        if toggle_visibility and not self.hotkeys_locked and not lock_toggled:
+            self.toggle_window_visibility()
+        for action in actions:
+            if action == "lock" or lock_toggled or self.hotkeys_locked:
+                continue
+            if action == "close":
+                self.close()
+                return
+            self.perform_global_action(action)
+        self.root.after(HOTKEY_DISPATCH_MS, self.poll_hotkey)
+
+    def start_hotkey_monitor(self) -> None:
+        """Capture key edges independently so slow UI work cannot lose a press."""
+        if sys.platform != "win32" or self.hotkey_thread is not None:
+            return
+        self.hotkey_thread = threading.Thread(
+            target=self.monitor_hotkeys,
+            name="QuietReaderHotkeys",
+            daemon=True,
+        )
+        self.hotkey_thread.start()
+
+    def monitor_hotkeys(self) -> None:
+        try:
+            while not self.hotkey_stop_event.is_set():
+                current_states = self.read_global_actions()
+                for action, is_pressed in current_states.items():
+                    if is_pressed and not self.global_action_states.get(action, False):
+                        if action == "minimize":
+                            with self.visibility_toggle_lock:
+                                self.visibility_toggle_pending = True
+                        else:
+                            self.pending_hotkey_actions.put(action)
+                self.global_action_states = current_states
+                self.hotkey_stop_event.wait(HOTKEY_SCAN_MS / 1000)
+        except BaseException as exception:
+            log_exception("hotkey monitor", exception)
 
     def read_global_actions(self) -> dict[str, bool]:
-        plain = lambda key: self.global_combo_pressed(key)
-        control = lambda key: self.global_combo_pressed(key, control=True)
+        virtual_keys = {
+            VK_F, VK_A, VK_C, VK_D, VK_O, VK_S, VK_Z,
+            VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_ADD, VK_SUBTRACT,
+            VK_OEM_PLUS, VK_OEM_MINUS, VK_OEM_3, VK_OEM_5,
+            VK_CONTROL, VK_SHIFT, VK_MENU,
+        }
+        user32 = ctypes.windll.user32
+        # Only use the current down state. A dedicated 5 ms monitor catches human
+        # key presses reliably and avoids GetAsyncKeyState's shared low-bit flag.
+        key_states = {
+            key: user32.GetAsyncKeyState(key) & 0xFFFF for key in virtual_keys
+        }
+        plain = lambda key: self.global_combo_pressed(key, key_states=key_states)
+        control = lambda key: self.global_combo_pressed(
+            key, control=True, key_states=key_states
+        )
         return {
+            "lock": plain(VK_OEM_3),
             "minimize": plain(VK_F),
-            "close": self.global_combo_pressed(VK_OEM_5, shift=True),
+            "close": self.global_combo_pressed(
+                VK_OEM_5, shift=True, key_states=key_states
+            ),
             "previous": plain(VK_Z) or plain(VK_PRIOR),
             "next": plain(VK_C) or plain(VK_NEXT),
             "stealth": plain(VK_A),
@@ -780,7 +1259,9 @@ class QuietReader:
             "font_up": (
                 control(VK_ADD)
                 or control(VK_OEM_PLUS)
-                or self.global_combo_pressed(VK_OEM_PLUS, control=True, shift=True)
+                or self.global_combo_pressed(
+                    VK_OEM_PLUS, control=True, shift=True, key_states=key_states
+                )
             ),
             "font_down": control(VK_SUBTRACT) or control(VK_OEM_MINUS),
             "opacity_up": control(VK_UP),
@@ -812,17 +1293,24 @@ class QuietReader:
         control: bool = False,
         shift: bool = False,
         alt: bool = False,
+        key_states: dict[int, int] | None = None,
     ) -> bool:
         if sys.platform != "win32":
             return False
-        user32 = ctypes.windll.user32
-        key_down = bool(user32.GetAsyncKeyState(virtual_key) & 0x8000)
-        if not key_down:
+        if key_states is None:
+            user32 = ctypes.windll.user32
+            keys = (virtual_key, VK_CONTROL, VK_SHIFT, VK_MENU)
+            key_states = {
+                key: user32.GetAsyncKeyState(key) & 0xFFFF for key in keys
+            }
+        if not (key_states.get(virtual_key, 0) & 0x8000):
             return False
         modifiers = {
-            "control": bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000),
-            "shift": bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000),
-            "alt": bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000),
+            # Modifiers must be down now. Their low "pressed since last query"
+            # bit must not turn a later key press into a false close shortcut.
+            "control": bool(key_states.get(VK_CONTROL, 0) & 0x8000),
+            "shift": bool(key_states.get(VK_SHIFT, 0) & 0x8000),
+            "alt": bool(key_states.get(VK_MENU, 0) & 0x8000),
         }
         return modifiers == {"control": control, "shift": shift, "alt": alt}
 
@@ -830,7 +1318,9 @@ class QuietReader:
         if sys.platform != "win32":
             return self.root.state() == "iconic"
         try:
-            return bool(ctypes.windll.user32.IsIconic(wintypes.HWND(self.window_handle())))
+            hwnd = wintypes.HWND(self.window_handle())
+            user32 = ctypes.windll.user32
+            return bool(user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd))
         except (AttributeError, OSError, tk.TclError):
             return self.root.state() == "iconic"
 
@@ -930,9 +1420,22 @@ class QuietReader:
             pass
 
     def close(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        self.hotkey_stop_event.set()
         if self.save_job:
             self.root.after_cancel(self.save_job)
         self.save_settings()
+        if sys.platform == "win32" and self.tray_data is not None:
+            ctypes.windll.shell32.Shell_NotifyIconW(
+                NIM_DELETE, ctypes.byref(self.tray_data)
+            )
+            self.tray_data = None
+        if sys.platform == "win32" and self.tray_hwnd:
+            self.tray_callback_active = False
+            ctypes.windll.user32.DestroyWindow(wintypes.HWND(self.tray_hwnd))
+            self.tray_hwnd = 0
         self.root.destroy()
         if sys.platform == "win32":
             for icon_handle in self.icon_handles:
@@ -942,15 +1445,31 @@ class QuietReader:
 
 def main() -> None:
     if sys.platform == "win32":
+        configure_win32_api()
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
                 "LocalTools.IntelligentDocumentAssistant"
             )
         except (AttributeError, OSError):
             pass
-    root = tk.Tk()
-    QuietReader(root)
-    root.mainloop()
+    crash_log = None
+    try:
+        path = runtime_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        crash_log = path.open("a", encoding="utf-8")
+        faulthandler.enable(crash_log, all_threads=True)
+    except OSError:
+        pass
+    try:
+        root = tk.Tk()
+        QuietReader(root)
+        root.mainloop()
+    except BaseException as exception:
+        log_exception("main", exception)
+        raise
+    finally:
+        if crash_log is not None:
+            crash_log.close()
 
 
 if __name__ == "__main__":
